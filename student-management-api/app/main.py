@@ -1,131 +1,224 @@
-from fastapi import FastAPI, HTTPException 
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, EmailStr
+from app.database import get_connection
+import psycopg
 
-app = FastAPI()
 
+app = FastAPI(title="Student Management API")
+
+
+# Request models
 class StudentCreate(BaseModel):
     name: str
     email: EmailStr
+
 
 class StudentUpdate(BaseModel):
     name: str | None = None
     email: EmailStr | None = None
 
+
+# Home endpoint
 @app.get("/")
 def home():
     return {"message": "Welcome to Student Management API"}
 
-students = [
-    {
-        "id": 1,
-        "name": "Ada",
-        "email": "ada@gmail.com"
-    },
-    {
-        "id": 2,
-        "name": "John",
-        "email": "john@gmail.com"
-    }
-]
 
+# READ: Get all students
 @app.get("/students")
 def get_students():
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+
+            cur.execute("""
+                SELECT id, name, email
+                FROM students
+                ORDER BY id
+            """)
+
+            students = cur.fetchall()
+
     return students
 
+
+# READ: Get one student
 @app.get("/students/{student_id}")
 def get_student_by_id(student_id: int):
 
-    for student in students:
-        if student["id"] == student_id:
-            return student
-            
-    raise HTTPException(
-        status_code=404,
-        detail="Student not found"
-    )
+    with get_connection() as conn:
+        with conn.cursor() as cur:
 
+            cur.execute(
+                """
+                SELECT id, name, email
+                FROM students
+                WHERE id = %s
+                """,
+                (student_id,)
+            )
+
+            student = cur.fetchone()
+
+    if student is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    return student
+
+
+# CREATE: Add a student
 @app.post("/students", status_code=201)
 def create_student(student_data: StudentCreate):
 
-    # 1. Generate a new ID
-    new_id = max(student["id"] for student in students) + 1
-    # new_id = len(students) + 1
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
 
-    # 2. Create a dictionary containing:
-    #    id, name and email
-    new_student = {
-        "id": new_id,
-        "name": student_data.name,
-        "email": student_data.email
-    }
+                cur.execute(
+                    """
+                    INSERT INTO students (name, email)
+                    VALUES (%s, %s)
+                    RETURNING id, name, email
+                    """,
+                    (student_data.name, student_data.email)
+                )
 
-    # 3. Add the new student to the students list
-    students.append(new_student)
+                new_student = cur.fetchone()
 
-    # 4. Return the new student
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409,
+            detail="A student with this email already exists"
+        )
+
     return new_student
 
+
+# UPDATE: Replace all editable student fields
 @app.put("/students/{student_id}")
 def update_student(student_id: int, student_data: StudentCreate):
 
-    for student in students:
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
 
-        if student["id"] == student_id:
+                cur.execute(
+                    """
+                    UPDATE students
+                    SET name = %s, email = %s
+                    WHERE id = %s
+                    RETURNING id, name, email
+                    """,
+                    (
+                        student_data.name,
+                        student_data.email,
+                        student_id
+                    )
+                )
 
-            # 1. Update the student's name
-            student["name"] = student_data.name
+                updated_student = cur.fetchone()
 
-            # 2. Update the student's email
-            student["email"] = student_data.email
-            # 3. Return the updated student
-            return student
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409,
+            detail="A student with this email already exists"
+        )
 
-    # 4. If the student is not found, raise a 404 error
-    raise HTTPException(
-        status_code=404,
-        detail="Student not found"
-    )
+    if updated_student is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
 
+    return updated_student
+
+
+# PARTIAL UPDATE: Change selected student fields
 @app.patch("/students/{student_id}")
-def partially_update_student(student_id: int, student_data: StudentUpdate):
+def partially_update_student(
+    student_id: int,
+    student_data: StudentUpdate
+):
 
-    for student in students:
+    update_data = student_data.model_dump(exclude_unset=True)
 
-        if student["id"] == student_id:
+    if not update_data:
+        raise HTTPException(
+            status_code=422,
+            detail="Provide at least one field to update"
+        )
 
-            # 1. Get only the fields submitted by the client
-            update_data = student_data.model_dump(exclude_unset=True)
+    if any(value is None for value in update_data.values()):
+        raise HTTPException(
+            status_code=422,
+            detail="Student name and email cannot be null"
+        )
 
-            # 2. Update the existing student dictionary
-            for key, value in update_data.items():
-                student[key] = value
-            # student.update(update_data)
+    try:
+        with get_connection() as conn:
+            with conn.cursor() as cur:
 
-            # 3. Return the updated student
-            return student
-    # 4. Raise a 404 error if student doesn't exist
-    raise HTTPException(
-        status_code=404, 
-        detail=f"Student with ID {student_id} not found"
-    )
+                cur.execute(
+                    """
+                    UPDATE students
+                    SET
+                        name = COALESCE(%s, name),
+                        email = COALESCE(%s, email)
+                    WHERE id = %s
+                    RETURNING id, name, email
+                    """,
+                    (
+                        update_data.get("name"),
+                        update_data.get("email"),
+                        student_id
+                    )
+                )
 
+                updated_student = cur.fetchone()
+
+    except psycopg.errors.UniqueViolation:
+        raise HTTPException(
+            status_code=409,
+            detail="A student with this email already exists"
+        )
+
+    if updated_student is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
+
+    return updated_student
+
+
+# DELETE: Remove a student
 @app.delete("/students/{student_id}")
 def delete_student(student_id: int):
 
-    for student in students:
+    with get_connection() as conn:
+        with conn.cursor() as cur:
 
-        if student["id"] == student_id:
+            cur.execute(
+                """
+                DELETE FROM students
+                WHERE id = %s
+                RETURNING id
+                """,
+                (student_id,)
+            )
 
-            # 1. Remove the student from the list
-            students.remove(student)
+            deleted_student = cur.fetchone()
 
-            # 2. Return a success response
-            return {
-                "message": "Student deleted successfully"
-            }
+    if deleted_student is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Student not found"
+        )
 
-    # 3. Raise a 404 error if the student doesn't exist
-    raise HTTPException(
-        status_code=404, 
-        detail=f"Student with ID {student_id} not found"
-    )
+    return {
+        "message": "Student deleted successfully",
+        "student_id": deleted_student["id"]
+    }
