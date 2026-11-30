@@ -1,11 +1,15 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
+from app.dependencies import get_current_user
 from pydantic import BaseModel, EmailStr
 from app.database import get_connection
 import psycopg
 
+from app.modules.users.users_routes import router as users_router
+
 
 app = FastAPI(title="Student Management API")
 
+app.include_router(users_router)
 
 # Request models
 class StudentCreate(BaseModel):
@@ -221,4 +225,15 @@ def delete_student(student_id: int):
     return {
         "message": "Student deleted successfully",
         "student_id": deleted_student["id"]
+    }
+
+
+@app.get("/profile")
+def read_profile(
+    current_user: dict = Depends(get_current_user)
+):
+    return {
+        "message": "You are authenticated",
+        "user_id": current_user["sub"],
+        "role": current_user["role"]
     }
